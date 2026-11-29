@@ -705,7 +705,7 @@ async function runCutout(id) {
     const src = await cutoutSource(mem);
     const cutBlob = await removeBackgroundBlob(src, txt => setPanelBusy(id, txt));
     const bmp = await fileToBitmap(cutBlob);
-    const res = await processPhoto(bmp, M[id].color);
+    const res = await processPhoto(bmp, M[id].color, { sharpen: true });
     if (res.kind !== 'sticker') throw new Error('cutout-empty');
     const cur = state.draft && state.draft.members[id];
     if (!cur) return;
@@ -992,7 +992,7 @@ function denoiseAlpha(px, w, h) {
   return removed;
 }
 
-async function processPhoto(bmp, color) {
+async function processPhoto(bmp, color, opts = {}) {
   const MAX = 1000;
   const sc = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
   const w = Math.max(1, Math.round(bmp.width * sc));
@@ -1013,7 +1013,7 @@ async function processPhoto(bmp, color) {
   if (!isCutout) return photoFrame(src, color);
 
   /* --- 알파 다듬기 → 경계 찾기 --- */
-  sharpenCutoutAlpha(px);
+  if (opts.sharpen) sharpenCutoutAlpha(px);   // 모델이 남긴 번짐만 정리 (직접 만든 누끼 PNG 는 그대로)
   denoiseAlpha(px, w, h);
   sx.putImageData(new ImageData(px, w, h), 0, 0);
   let minX = w, minY = h, maxX = 0, maxY = 0;

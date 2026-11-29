@@ -1,6 +1,6 @@
 /* 띠아네룩북 서비스 워커 */
-const VERSION = '5';
-const CACHE = 'ddiane-lookbook-v5';
+const VERSION = '6';
+const CACHE = 'ddiane-lookbook-v6';
 const ASSETS = [
   './',
   './index.html',
