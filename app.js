@@ -913,6 +913,17 @@ function rrPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+/* 모델이 남기는 낮은 알파의 번짐을 지우고 가장자리만 남긴다 */
+function sharpenCutoutAlpha(px) {
+  const LO = 96, HI = 176, span = HI - LO;
+  for (let i = 3; i < px.length; i += 4) {
+    const a = px[i];
+    if (a <= LO) px[i] = 0;
+    else if (a >= HI) px[i] = 255;
+    else px[i] = Math.round(((a - LO) / span) * 255);
+  }
+}
+
 /* 누끼 알파의 작은 자국(점)을 지워 테두리가 사진 주변에 흩날리지 않게 한다 */
 function denoiseAlpha(px, w, h) {
   const n = w * h;
@@ -976,7 +987,8 @@ async function processPhoto(bmp, color) {
 
   if (!isCutout) return photoFrame(src, color);
 
-  /* --- 알파 자국 다듬기 → 경계 찾기 --- */
+  /* --- 알파 다듬기 → 경계 찾기 --- */
+  sharpenCutoutAlpha(px);
   denoiseAlpha(px, w, h);
   sx.putImageData(new ImageData(px, w, h), 0, 0);
   let minX = w, minY = h, maxX = 0, maxY = 0;
