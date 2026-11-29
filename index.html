@@ -14,7 +14,9 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <link rel="icon" type="image/png" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css">
+<link rel="preconnect" href="https://api.open-meteo.com">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="./styles.css?v=2">
 </head>
 <body>
 
@@ -114,7 +116,12 @@
 
   <div class="sheet-body">
     <div class="field">
-      <span class="label">오늘 날씨</span>
+      <div class="fieldhead">
+        <span class="label">오늘 날씨</span>
+        <button type="button" class="wnow" id="localWeatherBtn" aria-label="내 동네 날씨 불러오기">
+          <span aria-hidden="true">📍</span><span class="wnow-t">내 동네 날씨</span>
+        </button>
+      </div>
       <div class="wrow" id="weatherRow"></div>
     </div>
 
@@ -156,6 +163,14 @@
       <button class="switch" id="sampleSwitch" role="switch" aria-checked="false" aria-label="샘플 미리보기"><i></i></button>
     </div>
 
+    <div class="srow">
+      <div class="srow-txt">
+        <b>사진 넣을 때 자동 누끼</b>
+        <span>배경을 지우고 3색 테두리를 입혀 넣어요. 처음 한 번만 모델을 받아요 (~40MB)</span>
+      </div>
+      <button class="switch" id="autoCutSwitch" role="switch" aria-checked="true" aria-label="자동 누끼"><i></i></button>
+    </div>
+
     <div class="sblock">
       <b>백업</b>
       <span>사진과 메모를 JSON 파일 하나로 내보내고 복원할 수 있어요.</span>
@@ -186,7 +201,7 @@
 
 <canvas id="cardCanvas" width="1080" height="680" hidden></canvas>
 
-<script src="./art.js"></script>
-<script src="./app.js"></script>
+<script src="./art.js?v=2"></script>
+<script src="./app.js?v=2"></script>
 </body>
 </html>

@@ -1,11 +1,12 @@
 /* 띠아네룩북 서비스 워커 */
-const CACHE = 'ddiane-lookbook-v1';
+const VERSION = '2';
+const CACHE = 'ddiane-lookbook-v2';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './art.js',
-  './app.js',
+  `./styles.css?v=${VERSION}`,
+  `./art.js?v=${VERSION}`,
+  `./app.js?v=${VERSION}`,
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',
@@ -33,6 +34,7 @@ self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  /* 날씨(Open-Meteo)·누끼 모델(CDN)·wasm 은 우리 출처가 아니므로 손대지 않고 네트워크로 통과시킨다 */
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === 'navigate') {

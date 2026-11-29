@@ -20,11 +20,200 @@ const WEATHERS = [
   { id: 'snow', label: '눈' }
 ];
 
+/* WMO 날씨 코드 → 앱의 날씨 id */
+const WMO_WEATHER = {
+  0: 'clear',
+  1: 'cloudy', 2: 'cloudy', 3: 'cloudy', 45: 'cloudy', 48: 'cloudy',
+  51: 'rain', 53: 'rain', 55: 'rain', 56: 'rain', 57: 'rain',
+  61: 'rain', 63: 'rain', 65: 'rain', 66: 'rain', 67: 'rain',
+  71: 'snow', 73: 'snow', 75: 'snow', 77: 'snow',
+  80: 'rain', 81: 'rain', 82: 'rain', 85: 'snow', 86: 'snow',
+  95: 'rain', 96: 'rain', 99: 'rain'
+};
+const weatherOfCode = code => WMO_WEATHER[Number(code)] || 'cloudy';
+
 const pad = n => String(n).padStart(2, '0');
 const isoOf = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const parseISO = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
 const todayISO = () => isoOf(new Date());
 const monthKey = (y, m) => `${y}-${pad(m + 1)}`;
+
+/* ---------------- 동네 날씨 (기기 위치 + Open-Meteo) ---------------- */
+const LocalWeather = (() => {
+  const SS_KEY = 'ddiane.weather.v1';
+  const TTL = 20 * 60 * 1000;          // 같은 날·같은 동네는 20분 캐시
+  const mem = new Map();
+  let denied = false;
+  try { denied = sessionStorage.getItem('ddiane.weather.denied') === '1'; } catch (e) { /* ignore */ }
+
+  const roundTemp = v => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return null;
+    return n === 0 ? 0 : n;
+  };
+  /* 좌표는 소수점 둘째 자리까지 묶어 캐시 키로만 쓴다 (저장·노출하지 않음) */
+  const cell = (lat, lon) => `${Number(lat).toFixed(2)},${Number(lon).toFixed(2)}`;
+
+  function cacheRead() {
+    try { return JSON.parse(sessionStorage.getItem(SS_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function cacheWrite(obj) {
+    try { sessionStorage.setItem(SS_KEY, JSON.stringify(obj)); } catch (e) { /* ignore */ }
+  }
+
+  function position() {
+    return new Promise((res, rej) => {
+      if (!navigator.geolocation) return rej({ reason: 'unsupported' });
+      navigator.geolocation.getCurrentPosition(
+        p => res(p.coords),
+        err => rej({ reason: err && err.code === 1 ? 'denied' : 'unavailable' }),
+        { enableHighAccuracy: false, timeout: 9000, maximumAge: 5 * 60 * 1000 }
+      );
+    });
+  }
+
+  async function get(dateStr, opts = {}) {
+    const force = !!opts.force;
+    if (denied && !force) return { ok: false, reason: 'denied' };
+
+    let coords;
+    try {
+      coords = await position();
+    } catch (e) {
+      if (e && e.reason === 'denied') {
+        denied = true;
+        try { sessionStorage.setItem('ddiane.weather.denied', '1'); } catch (err) { /* ignore */ }
+      }
+      return { ok: false, reason: (e && e.reason) || 'unavailable' };
+    }
+
+    const key = `${dateStr}|${cell(coords.latitude, coords.longitude)}`;
+    const now = Date.now();
+    if (!force) {
+      const hit = mem.get(key) || cacheRead()[key];
+      if (hit && now - hit.at < TTL) return { ok: true, weather: hit.weather, tMin: hit.tMin, tMax: hit.tMax, at: hit.at, cached: true };
+    }
+
+    const url = 'https://api.open-meteo.com/v1/forecast'
+      + `?latitude=${Number(coords.latitude).toFixed(3)}&longitude=${Number(coords.longitude).toFixed(3)}`
+      + '&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto';
+
+    let data;
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res || !res.ok) return { ok: false, reason: 'http' };
+      data = await res.json();
+    } catch (e) {
+      return { ok: false, reason: 'network' };
+    }
+
+    const daily = (data && data.daily) || {};
+    const times = daily.time || [];
+    const i = times.indexOf(dateStr);
+    if (i < 0) return { ok: false, reason: 'range' };
+
+    const out = {
+      weather: weatherOfCode(daily.weather_code && daily.weather_code[i]),
+      tMin: roundTemp(daily.temperature_2m_min && daily.temperature_2m_min[i]),
+      tMax: roundTemp(daily.temperature_2m_max && daily.temperature_2m_max[i]),
+      at: now
+    };
+    mem.set(key, out);
+    const c = cacheRead(); c[key] = out; cacheWrite(c);
+    return { ok: true, ...out };
+  }
+
+  return { get, get denied() { return denied; } };
+})();
+
+const hasTemp = v => v !== null && v !== undefined && v !== '';
+const AUTO_TRIED_KEY = 'ddiane.weather.autotried';
+let weatherBusy = false;
+
+async function permissionGranted() {
+  try {
+    if (!navigator.permissions || !navigator.permissions.query) return false;
+    const st = await navigator.permissions.query({ name: 'geolocation' });
+    return st.state === 'granted';
+  } catch (e) { return false; }
+}
+
+/* 자동 입력은 이번 세션에서 한 번만 위치 권한을 묻고, 그 뒤에는 허용된 경우에만 시도한다 */
+async function autofillWeatherIfEmpty() {
+  const d = state.draft;
+  if (!d || d.date !== todayISO()) return;
+  if (d.weather || hasTemp(d.tMin) || hasTemp(d.tMax)) return;
+  let tried = false;
+  try { tried = sessionStorage.getItem(AUTO_TRIED_KEY) === '1'; } catch (e) { /* ignore */ }
+  if (tried && !(await permissionGranted())) return;
+  try { sessionStorage.setItem(AUTO_TRIED_KEY, '1'); } catch (e) { /* ignore */ }
+  if (!state.draft || state.draft.date !== d.date) return;
+  fillLocalWeather({ manual: false });
+}
+
+function applyWeather(d, w, force) {
+  if (!d) return false;
+  let filled = false;
+  if (w.weather && (force || !d.weather)) { d.weather = w.weather; filled = true; }
+  if (w.tMin != null && (force || !hasTemp(d.tMin))) { d.tMin = w.tMin; filled = true; }
+  if (w.tMax != null && (force || !hasTemp(d.tMax))) { d.tMax = w.tMax; filled = true; }
+  if (!filled) return false;
+
+  $$('#weatherRow .wbtn').forEach(x => x.classList.toggle('on', x.dataset.w === d.weather));
+  const mn = $('#tMin'), mx = $('#tMax');
+  if (mn) mn.value = hasTemp(d.tMin) ? d.tMin : '';
+  if (mx) mx.value = hasTemp(d.tMax) ? d.tMax : '';
+  return true;
+}
+
+async function fillLocalWeather(opts = {}) {
+  const manual = !!opts.manual;
+  const d = state.draft;
+  const btn = $('#localWeatherBtn');
+  if (!d || weatherBusy) return false;
+
+  weatherBusy = true;
+  if (btn) {
+    btn.classList.remove('ok');
+    btn.classList.add('loading');
+    btn.disabled = true;
+    const lb = $('.wnow-t', btn);
+    if (lb) lb.textContent = '불러오는 중…';
+  }
+
+  const target = d.date;
+  const r = await LocalWeather.get(target, { force: manual });
+
+  weatherBusy = false;
+  if (btn) {
+    btn.classList.remove('loading');
+    btn.disabled = false;
+    const lb = $('.wnow-t', btn);
+    if (lb) lb.textContent = '내 동네 날씨';
+  }
+  if (!state.draft || state.draft.date !== target) return false;   // 다른 날짜로 넘어갔으면 버린다
+
+  if (!r.ok) {
+    if (manual) {
+      const msg = r.reason === 'denied' || r.reason === 'unsupported'
+        ? '위치 권한을 허용하면 동네 기온이 자동으로 들어가요'
+        : r.reason === 'range'
+          ? '이 날짜는 날씨 예보 범위 밖이에요'
+          : '날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러 주세요';
+      toast(msg);
+    }
+    return false;
+  }
+
+  const filled = applyWeather(state.draft, r, manual);
+  if (manual) {
+    if (filled) toast('내 동네 날씨를 채웠어요');
+  } else if (filled && btn) {
+    btn.classList.add('ok');
+    setTimeout(() => btn.classList.remove('ok'), 2400);
+  }
+  return filled;
+}
 
 const state = {
   view: 'kids',            // kids | eoni
@@ -36,8 +225,11 @@ const state = {
   sampleCache: new Map(),
   sampleReady: new Set(),  // 'YYYY-MM' 샘플 생성 완료
   draft: null,
-  sheetMember: 'ddiyong'
+  sheetMember: 'ddiyong',
+  autoCut: true            // 사진을 넣으면 자동으로 누끼를 딸지 (설정에 저장)
 };
+
+const AUTO_CUT_KEY = 'ddiane.lookbook.autocut';
 
 /* ---------------- 저장소 (IndexedDB) ---------------- */
 const Store = (() => {
@@ -313,6 +505,7 @@ function panelHTML(id) {
         <button class="tool" data-clip="${id}">붙여넣기</button>
         <button class="tool danger" data-clear="${id}">지우기</button>
       </div>
+      <div class="pz-cut" data-cut="${id}" hidden></div>
     </div>
     <textarea class="memo" data-memo="${id}" rows="3" placeholder="${m.name} 오늘의 옷 · 브랜드 / 사이즈 / 코디"></textarea>
   </div>`;
@@ -327,6 +520,203 @@ function renderPz(id) {
   pz.innerHTML = `<div class="pz-load">사진 준비 중…</div><div class="pz-hint">${M[id].name} 사진</div>` +
     (has ? `<img src="${mem.img}" alt="${M[id].name} 사진">` : '');
   pz.setAttribute('contenteditable', has ? 'false' : 'true');
+  updateCutBar(id);
+}
+
+/* ---------------- 자동 누끼 (배경 지우기) ---------------- */
+const CUT_LIB_URL = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
+const CUT_MAX = 1024;          // 아이폰 메모리를 생각해 먼저 줄여 둔다
+const CUT_FAIL_KEY = 'ddiane.cut.failed';
+const cutBusy = {};
+let cutLibPromise = null;
+
+function loadCutLib() {
+  if (!cutLibPromise) {
+    cutLibPromise = import(CUT_LIB_URL).catch(e => { cutLibPromise = null; throw e; });
+  }
+  return cutLibPromise;
+}
+
+function cutBarHTML(id) {
+  const mem = state.draft && state.draft.members[id];
+  if (!mem || !mem.img || cutBusy[id]) return '';
+  const canCut = mem.kind !== 'sticker';
+  const canRestore = !!mem.raw;
+  if (!canCut && !canRestore) return '';
+  return (canCut ? `<button class="tool cut" data-cutout="${id}">✂️ 자동 누끼</button>` : '') +
+    (canRestore ? `<button class="tool restore" data-restore="${id}">↩️ 원본으로</button>` : '');
+}
+
+function updateCutBar(id) {
+  const box = $(`.pz-cut[data-cut="${id}"]`);
+  if (!box) return;
+  const html = cutBarHTML(id);
+  box.innerHTML = html;
+  box.hidden = !html;
+}
+
+function setPanelBusy(id, text) {
+  const pz = $(`.pz[data-pz="${id}"]`);
+  if (!pz) return;
+  const load = $('.pz-load', pz);
+  if (text) {
+    if (load) load.textContent = text;
+    pz.classList.add('loading');
+  } else {
+    pz.classList.remove('loading');
+  }
+}
+
+/* 어떤 사진이든 최대 CUT_MAX 로 줄여 PNG 로 만든다 */
+async function resizeToPng(src, max = CUT_MAX) {
+  const bmp = await fileToBitmap(src);
+  const sc = Math.min(1, max / Math.max(bmp.width || 1, bmp.height || 1));
+  const w = Math.max(1, Math.round((bmp.width || 1) * sc));
+  const h = Math.max(1, Math.round((bmp.height || 1) * sc));
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  ctx.drawImage(bmp, 0, 0, w, h);
+  return await new Promise(res => cv.toBlob(b => res(b), 'image/png'));
+}
+
+/* 네트워크·메모리 문제로 모델을 못 쓰는 환경을 위한 캔버스 폴백:
+   테두리에서 이어진 단색 배경을 지운다 (효과 없으면 실패로 돌린다) */
+async function quickCutout(pngBlob) {
+  const bmp = await fileToBitmap(pngBlob);
+  const w = bmp.width, h = bmp.height;
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  ctx.drawImage(bmp, 0, 0);
+  const img = ctx.getImageData(0, 0, w, h);
+  const px = img.data;
+  const TOL = 52 * 52 * 3;
+  const seen = new Uint8Array(w * h);
+  const queue = [];
+  const push = (x, y, r, g, b) => {
+    const i = y * w + x;
+    if (seen[i]) return;
+    seen[i] = 1;
+    queue.push(x, y, r, g, b);
+  };
+  const seed = (x, y) => {
+    const i = (y * w + x) * 4;
+    push(x, y, px[i], px[i + 1], px[i + 2]);
+  };
+  for (let x = 0; x < w; x++) { seed(x, 0); seed(x, h - 1); }
+  for (let y = 0; y < h; y++) { seed(0, y); seed(w - 1, y); }
+
+  let removed = 0;
+  for (let q = 0; q < queue.length; q += 5) {
+    const x = queue[q], y = queue[q + 1], r = queue[q + 2], g = queue[q + 3], b = queue[q + 4];
+    const i = (y * w + x) * 4;
+    if (px[i + 3] > 0) { px[i + 3] = 0; removed++; }
+    const nb = [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]];
+    for (const [nx, ny] of nb) {
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const j = ny * w + nx;
+      if (seen[j]) continue;
+      const k = j * 4;
+      const d = (px[k] - r) ** 2 + (px[k + 1] - g) ** 2 + (px[k + 2] - b) ** 2;
+      if (d > TOL) continue;
+      push(nx, ny, r, g, b);
+    }
+  }
+
+  const ratio = removed / (w * h);
+  if (ratio < 0.08 || ratio > 0.92) throw new Error('cutout-weak');
+  const out = document.createElement('canvas');
+  out.width = w; out.height = h;
+  out.getContext('2d').putImageData(img, 0, 0);
+  return await new Promise(res => out.toBlob(b => res(b), 'image/png'));
+}
+
+/* 모델(지연 로딩) → 실패하면 캔버스 폴백 */
+async function removeBackgroundBlob(src, onStage) {
+  const png = await resizeToPng(src, CUT_MAX);
+  if (!png) throw new Error('resize');
+  try {
+    const lib = await loadCutLib();
+    const remove = lib.removeBackground || lib.default;
+    if (typeof remove !== 'function') throw new Error('no-lib');
+    onStage('누끼 따는 중…');
+    const out = await remove(png, {
+      model: 'isnet_quint8',
+      output: { format: 'image/png' },
+      progress: (key, current, total) => {
+        if (/^fetch/.test(String(key))) {
+          const pct = total ? Math.round((current / total) * 100) : 0;
+          onStage(`누끼 모델 받는 중… ${pct}%`);
+        } else {
+          onStage('누끼 따는 중…');
+        }
+      }
+    });
+    if (out && out.size) return out;
+  } catch (e) {
+    console.warn('[cutout] model', e);
+  }
+  onStage('누끼 따는 중…');
+  return await quickCutout(await resizeToPng(png, 640));
+}
+
+function cutoutSource(mem) {
+  if (mem.srcBlob) return mem.srcBlob;
+  return fetch(mem.img).then(r => r.blob());
+}
+
+async function runCutout(id) {
+  const d = state.draft;
+  if (!d || cutBusy[id]) return;
+  const mem = d.members[id];
+  if (!mem || !mem.img) return;
+
+  cutBusy[id] = true;
+  updateCutBar(id);
+  setPanelBusy(id, '누끼 준비 중…');
+  let ok = false;
+  try {
+    const src = await cutoutSource(mem);
+    const cutBlob = await removeBackgroundBlob(src, txt => setPanelBusy(id, txt));
+    const bmp = await fileToBitmap(cutBlob);
+    const res = await processPhoto(bmp, M[id].color);
+    if (res.kind !== 'sticker') throw new Error('cutout-empty');
+    const cur = state.draft && state.draft.members[id];
+    if (!cur) return;
+    const raw = cur.raw || { img: cur.img, ar: cur.ar || null, kind: cur.kind || 'photo' };
+    state.draft.members[id] = { ...cur, img: res.url, ar: res.w / res.h, kind: res.kind, raw };
+    renderPz(id);
+    toast('누끼를 따서 넣었어요');
+    ok = true;
+  } catch (e) {
+    console.warn('[cutout]', e);
+    try { sessionStorage.setItem(CUT_FAIL_KEY, '1'); } catch (err) { /* ignore */ }
+    toast('자동 누끼를 못 따서 원본으로 넣었어요. 아이폰 사진 앱에서 꾹 눌러 붙여넣기도 가능해요!');
+  } finally {
+    cutBusy[id] = false;
+    setPanelBusy(id, null);
+    updateCutBar(id);
+  }
+  return ok;
+}
+
+function restoreOriginal(id) {
+  const mem = state.draft && state.draft.members[id];
+  if (!mem || !mem.raw) return;
+  state.draft.members[id] = { ...mem, img: mem.raw.img, ar: mem.raw.ar, kind: mem.raw.kind };
+  renderPz(id);
+  toast('원본 사진으로 되돌렸어요');
+}
+
+function maybeAutoCutout(id) {
+  if (!state.autoCut) return;
+  let failed = false;
+  try { failed = sessionStorage.getItem(CUT_FAIL_KEY) === '1'; } catch (e) { /* ignore */ }
+  if (failed) return;
+  const mem = state.draft.members[id];
+  if (!mem || mem.kind !== 'photo') return;
+  runCutout(id);
 }
 
 function showPanel(id) {
@@ -359,12 +749,16 @@ function bindPanels() {
       file.value = '';
     });
     $('[data-clear]', panel).addEventListener('click', () => {
-      state.draft.members[id] = { ...(state.draft.members[id] || {}), img: null, ar: null };
+      state.draft.members[id] = { ...(state.draft.members[id] || {}), img: null, ar: null, kind: null, raw: null, srcBlob: null };
       renderPz(id);
       const tab = $(`#mtabs .mtab[data-tab="${id}"]`);
       if (tab) tab.classList.remove('filled');
     });
     $('[data-clip]', panel).addEventListener('click', () => pasteFromClipboard(id));
+    $('.pz-cut', panel).addEventListener('click', ev => {
+      if (ev.target.closest('[data-cutout]')) { runCutout(id); return; }
+      if (ev.target.closest('[data-restore]')) restoreOriginal(id);
+    });
     memo.addEventListener('input', () => {
       state.draft.members[id].memo = memo.value;
     });
@@ -400,22 +794,29 @@ async function pasteFromClipboard(id) {
   }
 }
 
-async function setMemberPhoto(id, file) {
+async function setMemberPhoto(id, file, opts = {}) {
   const pz = $(`.pz[data-pz="${id}"]`);
   if (pz) pz.classList.add('loading');
   try {
     const bmp = await fileToBitmap(file);
     const res = await processPhoto(bmp, M[id].color);
-    state.draft.members[id] = { ...(state.draft.members[id] || {}), img: res.url, ar: res.w / res.h, kind: res.kind };
+    const prev = state.draft.members[id] || {};
+    state.draft.members[id] = {
+      ...prev,
+      img: res.url, ar: res.w / res.h, kind: res.kind,
+      srcBlob: file,          // 누끼를 다시 딸 때 쓰는 원본 (이 기기 메모리에만 있음)
+      raw: null
+    };
     renderPz(id);
     const tab = $(`#mtabs .mtab[data-tab="${id}"]`);
     if (tab) tab.classList.add('filled');
+    if (opts.auto !== false) maybeAutoCutout(id);
   } catch (e) {
     console.error(e);
     toast('사진을 읽지 못했어요. 다른 사진으로 해 보세요');
   } finally {
     const p2 = $(`.pz[data-pz="${id}"]`);
-    if (p2) p2.classList.remove('loading');
+    if (p2 && !cutBusy[id]) p2.classList.remove('loading');
   }
 }
 
@@ -439,6 +840,7 @@ function openSheet(date) {
   $('#sheet').classList.add('open');
   $('#backdrop').classList.add('show');
   document.body.style.overflow = 'hidden';
+  autofillWeatherIfEmpty();
 }
 
 function closeSheet() {
@@ -1015,6 +1417,7 @@ function openSettings() {
   $('#backdrop').classList.add('show');
   document.body.style.overflow = 'hidden';
   $('#sampleSwitch').setAttribute('aria-checked', String(state.samples));
+  $('#autoCutSwitch').setAttribute('aria-checked', String(state.autoCut));
 }
 function closeSettings() {
   $('#settings').classList.remove('open');
@@ -1106,6 +1509,14 @@ function bind() {
   $('#tMin').addEventListener('input', ev => { if (state.draft) state.draft.tMin = ev.target.value.replace(/[^0-9-]/g, ''); });
   $('#tMax').addEventListener('input', ev => { if (state.draft) state.draft.tMax = ev.target.value.replace(/[^0-9-]/g, ''); });
 
+  $('#localWeatherBtn').addEventListener('click', () => fillLocalWeather({ manual: true }));
+  $('#autoCutSwitch').addEventListener('click', () => {
+    state.autoCut = !state.autoCut;
+    $('#autoCutSwitch').setAttribute('aria-checked', String(state.autoCut));
+    try { localStorage.setItem(AUTO_CUT_KEY, state.autoCut ? '1' : '0'); } catch (e) { /* ignore */ }
+    toast(state.autoCut ? '이제 사진을 넣으면 자동으로 누끼를 딸게요' : '자동 누끼를 껐어요. 사진 칸의 ✂️ 버튼으로 따로 딸 수 있어요');
+  });
+
   $('#mtabs').addEventListener('click', ev => {
     const b = ev.target.closest('.mtab');
     if (b) showPanel(b.dataset.tab);
@@ -1178,6 +1589,12 @@ function changeMonth(delta) {
 
 /* ---------------- 시작 ---------------- */
 async function init() {
+  try {
+    const saved = localStorage.getItem(AUTO_CUT_KEY);
+    if (saved === '0') state.autoCut = false;
+    else if (saved === '1') state.autoCut = true;
+  } catch (e) { /* ignore */ }
+
   const now = new Date();
   state.y = now.getFullYear();
   state.m = now.getMonth();
