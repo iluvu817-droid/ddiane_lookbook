@@ -580,6 +580,30 @@ async function resizeToPng(src, max = CUT_MAX) {
   return await new Promise(res => cv.toBlob(b => res(b), 'image/png'));
 }
 
+/* 테두리가 거의 같은 색이어야 '단색 배경' 사진으로 보고 폴백을 시도한다
+   (복잡한 배경은 캔버스 폴백이 엉뚱하게 잘리므로 시도하지 않는다) */
+function borderUniform(px, w, h) {
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 40));
+  const acc = [];
+  let sr = 0, sg = 0, sb = 0, n = 0;
+  const add = (x, y) => {
+    const i = (y * w + x) * 4;
+    if (px[i + 3] <= 8) return;
+    acc.push(px[i], px[i + 1], px[i + 2]);
+    sr += px[i]; sg += px[i + 1]; sb += px[i + 2]; n++;
+  };
+  for (let x = 0; x < w; x += step) { add(x, 0); add(x, h - 1); }
+  for (let y = 0; y < h; y += step) { add(0, y); add(w - 1, y); }
+  if (n < 8) return false;
+  const mr = sr / n, mg = sg / n, mb = sb / n;
+  let far = 0;
+  for (let k = 0; k < n; k++) {
+    const dr = acc[k * 3] - mr, dg = acc[k * 3 + 1] - mg, db = acc[k * 3 + 2] - mb;
+    if (Math.sqrt(dr * dr + dg * dg + db * db) > 46) far++;
+  }
+  return far / n < 0.25;
+}
+
 /* 네트워크·메모리 문제로 모델을 못 쓰는 환경을 위한 캔버스 폴백:
    테두리에서 이어진 단색 배경을 지운다 (효과 없으면 실패로 돌린다) */
 async function quickCutout(pngBlob) {
@@ -591,6 +615,7 @@ async function quickCutout(pngBlob) {
   ctx.drawImage(bmp, 0, 0);
   const img = ctx.getImageData(0, 0, w, h);
   const px = img.data;
+  if (!borderUniform(px, w, h)) throw new Error('busy-background');
   const TOL = 52 * 52 * 3;
   const seen = new Uint8Array(w * h);
   const queue = [];
