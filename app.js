@@ -913,6 +913,49 @@ function rrPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+/* 누끼 알파의 작은 자국(점)을 지워 테두리가 사진 주변에 흩날리지 않게 한다 */
+function denoiseAlpha(px, w, h) {
+  const n = w * h;
+  const labels = new Int32Array(n).fill(-1);
+  const stack = new Int32Array(n);
+  const areas = [];
+  let next = 0;
+  for (let i = 0; i < n; i++) {
+    if (labels[i] !== -1 || px[i * 4 + 3] <= 24) continue;
+    const lab = next++;
+    let sp = 0, area = 0;
+    stack[sp++] = i; labels[i] = lab;
+    while (sp > 0) {
+      const p = stack[--sp];
+      area++;
+      const x = p % w, y = (p - x) / w;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          const q = ny * w + nx;
+          if (labels[q] !== -1 || px[q * 4 + 3] <= 24) continue;
+          labels[q] = lab; stack[sp++] = q;
+        }
+      }
+    }
+    areas.push(area);
+  }
+  if (!areas.length) return 0;
+  let maxArea = 0;
+  for (const a of areas) if (a > maxArea) maxArea = a;
+  const minArea = Math.max(60, maxArea * 0.004);
+  const keep = areas.map(a => a >= minArea);
+  let removed = 0;
+  for (let i = 0; i < n; i++) {
+    const lab = labels[i];
+    if (lab >= 0 && !keep[lab]) { px[i * 4 + 3] = 0; removed++; }
+  }
+  return removed;
+}
+
 async function processPhoto(bmp, color) {
   const MAX = 1000;
   const sc = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
@@ -933,7 +976,9 @@ async function processPhoto(bmp, color) {
 
   if (!isCutout) return photoFrame(src, color);
 
-  /* --- 알파 경계 찾기 --- */
+  /* --- 알파 자국 다듬기 → 경계 찾기 --- */
+  denoiseAlpha(px, w, h);
+  sx.putImageData(new ImageData(px, w, h), 0, 0);
   let minX = w, minY = h, maxX = 0, maxY = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
